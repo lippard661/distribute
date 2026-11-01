@@ -183,6 +183,13 @@
 #    install.) An extraction that fails with EPERM now says the file or
 #    its directory may still be immutable: Archive::Tar replaces a file by
 #    unlinking and recreating it, so the directory must be unlocked too.
+# Modified 31 October 2026 by Claude Opus 5.5 at the direction of Jim
+#    Lippard (version 1.9b): every syslock group, from .grp files as well
+#    as the defaults, is now unlocked only if this host's syslock.conf
+#    defines it; others are skipped with a warning. A .grp built from a
+#    distribute.conf entry shared by OpenBSD and Linux hosts could name a
+#    group (etcdir) that the Linux host's syslock.conf lacks, and syslock's
+#    "doesn't exist" made install.pl abort.
 use strict;
 use warnings;
 use Archive::Tar;
@@ -210,7 +217,7 @@ if ($^O eq 'darwin' || $^O eq 'linux') {
 
 ### Constants.
 
-my $VERSION = 'install.pl version 1.9a of 18 October 2026.';
+my $VERSION = 'install.pl version 1.9b of 31 October 2026.';
 
 my $INSTALL_DIR = '/var/install';
 $INSTALL_DIR = '/var/installation' if ($^O eq 'darwin');
@@ -611,6 +618,25 @@ if ($use_syslock && grep { package_pending ($_) } @files) {
 	push (@SYSLOCK_GROUPS, $group) unless (grep { $_ eq $group } @SYSLOCK_GROUPS);
     }
     print "DEBUG: syslock_groups = @SYSLOCK_GROUPS\n" if ($debug_flag);
+}
+
+# Unlock only groups this host's syslock.conf defines. A .grp is built
+# from a distribute.conf entry shared by every host it goes to, so it can
+# name a group (etcdir, say) that one host's syslock.conf lacks, and
+# syslock dies on an unknown group, which would abort the whole install.
+# Skipping it fails safe: if a file it should have unlocked really is
+# locked, extracting that file fails with EPERM. A "group:type" entry is
+# checked by its group name. If syslock.conf has no group: lines at all
+# (or cannot be read), every group is passed to syslock as before.
+if ($use_syslock) {
+    my %defined = syslock_conf_groups ();
+    if (%defined) {
+	my @skipped = grep { !$defined{(split (/:/, $_))[0]} } @SYSLOCK_GROUPS;
+	if (@skipped) {
+	    print "Warning: syslock group(s) @skipped not defined in $SYSLOCK_CONF on this host; not unlocking them.\n";
+	    @SYSLOCK_GROUPS = grep { $defined{(split (/:/, $_))[0]} } @SYSLOCK_GROUPS;
+	}
+    }
 }
 
 # Get date for CHANGELOG entry and get that started.
