@@ -200,6 +200,12 @@
 #    instead of an unchecked exec of /bin/chmod (which also needed an
 #    unveil-exec in the config). Drop the duplicate fattr from the
 #    ip-address custom pledge; comment why /dev/null is unveiled.
+# Modified 29 December 2026 by Claude Opus 5.5 at the direction of Jim
+#    Lippard (version 1.10a): at the end of every run, report any file in
+#    $INSTALL_DIR/<host>, for each host in host-list, that is not part of
+#    this run, with its date (report only; nothing is shipped or removed).
+#    A failed removal of a shipped file is reported instead of ignored.
+#    An unknown option exits 1 (was 0).
 use strict;
 use warnings;
 use Archive::Tar;
@@ -219,7 +225,7 @@ use if $^O eq "openbsd", "OpenBSD::MkTemp", qw( mkdtemp );
 use if $^O eq "openbsd", "OpenBSD::Pledge";
 use if $^O eq "openbsd", "OpenBSD::Unveil";
 
-my $VERSION = 'distribute.pl version 1.10 of 15 October 2026.';
+my $VERSION = 'distribute.pl version 1.10a of 29 December 2026.';
 
 my $INSTALL_DIR = '/var/install';
 my $PKG_DIR = '/usr/ports/packages/amd64/all';
@@ -344,7 +350,7 @@ $SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { die "Caught SIG$_[0], aborting.\n" };
 ### Main program.
 
 # Get options first.
-getopts ('46pdVc:h:k:', \%opts) || exit;
+getopts ('46pdVc:h:k:', \%opts) || exit 1;
 
 # -V version
 if ($opts{'V'}) {
@@ -837,7 +843,7 @@ foreach $host (keys (%host_package_path)) {
     if ($host ne $SHORT_HOSTNAME) {
 	# Now clean it all up and delete them.
 	foreach $file (@rsync_file_list) {
-	    unlink ($file);
+	    unlink ($file) || warn "Could not remove staged file $file: $!\n";
 	}
     }
 }
@@ -851,11 +857,52 @@ rmtree ($temp_dir);
 # Report failed hosts.
 print "Distribution failed for: @failed_hosts\n" if ($had_errors);
 
+# Report anything in the staging directories that isn't part of this run.
+report_other_staged_files ();
+
 # Exit.
 exit 1 if ($had_errors);
 exit 0;
 
 ### Subroutines.
+
+# Report what is in $INSTALL_DIR/<host>, for every host in host-list, that
+# this run didn't stage. On the local host that is waiting for install.pl
+# alongside this run's files; for a remote host it was never shipped
+# (shipped files are removed). Report only: nothing is shipped or removed.
+sub report_other_staged_files {
+    my %this_run = map { $_ => 1 } @files_to_ship_and_remove;
+    my @report;
+    foreach my $h (@HOSTS) {
+	my $dir = "$INSTALL_DIR/$h";
+	next unless (-d $dir);
+	my $dh;
+	if (!opendir ($dh, $dir)) {
+	    warn "Could not read $dir: $!\n";
+	    next;
+	}
+	my @entries = sort grep { $_ ne '.' && $_ ne '..' } readdir ($dh);
+	closedir ($dh);
+	my @lines;
+	foreach my $entry (@entries) {
+	    my $path = "$dir/$entry";
+	    next if ($this_run{$path});
+	    my @st = lstat ($path);
+	    my $when = @st ? strftime ('%Y-%m-%d %H:%M', localtime ($st[9])) : '?';
+	    my $kind = (-l _) ? ' (symlink)' : (-d _) ? ' (directory)'
+		: (-f _) ? '' : ' (not a regular file)';
+	    push (@lines, "    $entry  $when$kind\n");
+	}
+	next unless (@lines);
+	my $why = ($h eq $SHORT_HOSTNAME)
+	    ? 'waiting for install.pl here'
+	    : 'not shipped to that host';
+	push (@report, "  $dir ($why):\n", @lines);
+    }
+    if (@report) {
+	print "Files in $INSTALL_DIR not part of this run:\n", @report;
+    }
+}
 
 # Cleanup, called from END block.
 sub cleanup {
