@@ -206,6 +206,11 @@
 #    this run, with its date (report only; nothing is shipped or removed).
 #    A failed removal of a shipped file is reported instead of ignored.
 #    An unknown option exits 1 (was 0).
+# Modified 31 December 2026 by Claude Opus 5.5 at the direction of Jim
+#    Lippard (version 1.10b): yes_or_no treats end of input (Ctrl-D, a
+#    closed terminal, </dev/null) as "no"; it repeated the prompt forever.
+#    Shared with install.pl 1.10, which needs it to finish an install
+#    after a lost connection.
 use strict;
 use warnings;
 use Archive::Tar;
@@ -225,7 +230,7 @@ use if $^O eq "openbsd", "OpenBSD::MkTemp", qw( mkdtemp );
 use if $^O eq "openbsd", "OpenBSD::Pledge";
 use if $^O eq "openbsd", "OpenBSD::Unveil";
 
-my $VERSION = 'distribute.pl version 1.10a of 29 December 2026.';
+my $VERSION = 'distribute.pl version 1.10b of 31 December 2026.';
 
 my $INSTALL_DIR = '/var/install';
 my $PKG_DIR = '/usr/ports/packages/amd64/all';
@@ -2256,6 +2261,12 @@ sub yes_or_no {
     while (1) {
         print "$query";
         $answer = <STDIN>;
+        # End of input (Ctrl-D, a closed or hung-up terminal, </dev/null)
+        # is "no"; it used to repeat the prompt forever.
+        if (!defined ($answer)) {
+            print "\n";
+            return 0;
+        }
         chomp ($answer);
 
         if ($answer eq 'yes' || $answer eq 'y') {

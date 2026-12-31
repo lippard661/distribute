@@ -190,6 +190,41 @@
 #    distribute.conf entry shared by OpenBSD and Linux hosts could name a
 #    group (etcdir) that the Linux host's syslock.conf lacks, and syslock's
 #    "doesn't exist" made install.pl abort.
+# Modified 31 December 2026 by Claude Opus 5.5 at the direction of Jim
+#    Lippard (version 1.10): quit, Ctrl-C and cleanup. A syslock group is
+#    recorded for re-locking before sysunlock runs, so a sysunlock that is
+#    interrupted or fails part way no longer leaves that group unlocked.
+#    SIGQUIT now aborts and re-locks like INT and TERM (it skipped END).
+#    The first INT, TERM or QUIT makes later ones ignored, so repeated
+#    Ctrl-Cs cannot cut the cleanup short (Perl runs no %SIG handler
+#    during END); END ignores them too. syslock is run for re-locking in
+#    its own process group with these signals ignored, so a Ctrl-C at the
+#    terminal no longer kills the re-lock. SIGHUP and SIGPIPE (terminal or
+#    ssh connection gone, or the reader of the output gone) no longer abort
+#    (SIGPIPE used to kill install.pl without re-locking): output is sent
+#    to /dev/null and the install finishes and re-locks; CHANGELOG notes
+#    it, and any re-lock failure after it is appended to CHANGELOG. An
+#    interrupt that a library's eval caught (Signify::verify, Archive::Tar)
+#    is acted on at the next file. A .grp file and its signature are
+#    removed only with their own package, so a run that stops early leaves
+#    them for the retry (they were removed before anything was installed,
+#    and the retry did not unlock the package's groups); a package whose
+#    .grp is unsigned or fails verification is skipped and left in place;
+#    a .grp without its package, or a .sig without its .grp, is reported
+#    and left in place to be examined (neither should ever be there; a
+#    .sig was ignored silently, a .grp was used and removed). Without syslock,
+#    .grp files are no longer reported as extraneous, and are removed with
+#    their package. The CHANGELOG entry is also written when the run stops
+#    early (before re-locking), with any package that was part way through;
+#    previously everything installed before the stop went unrecorded. A
+#    pkg_add killed by INT, TERM or QUIT (a terminal Ctrl-C reaches pkg_add,
+#    not install.pl) now stops the run; other pkg_add failures are
+#    reported (they were silent). Files are installed in name order, so of
+#    two bundles for this host the older is installed first (readdir order
+#    could install it last, over the newer). CHANGELOG paths no longer
+#    begin "//". An unknown option exits 1 (was 0). yes_or_no treats end
+#    of input as "no" (it repeated the prompt forever); shared with
+#    distribute.pl.
 use strict;
 use warnings;
 use Archive::Tar;
@@ -217,7 +252,7 @@ if ($^O eq 'darwin' || $^O eq 'linux') {
 
 ### Constants.
 
-my $VERSION = 'install.pl version 1.9b of 31 October 2026.';
+my $VERSION = 'install.pl version 1.10 of 31 December 2026.';
 
 my $INSTALL_DIR = '/var/install';
 $INSTALL_DIR = '/var/installation' if ($^O eq 'darwin');
@@ -337,6 +372,11 @@ my $debug_flag = 0;
 my $force_flag = 0;
 my $use_syslock = 1;
 
+# Signal and progress state, used by the handlers, END and write_changelog.
+my ($interrupted, $connection_lost, $changelog_written);
+my ($in_progress, $extract_progress); # package being installed; its lines
+my (%pkg_has_grp, %skip_pkg);         # .grp verified for package; skip reason
+
 ### Main program.
 
 # Install script:
@@ -352,7 +392,7 @@ my $use_syslock = 1;
 # 10. Update CHANGELOG.
 
 # Check options.
-getopts ('dfk:nV', \%opts) || exit;
+getopts ('dfk:nV', \%opts) || exit 1;
 
 # -V version
 if ($opts{'V'}) {
@@ -432,10 +472,12 @@ elsif (!$custom_key_option) {
 die "Invalid host name: $SHORT_HOSTNAME\n" 
     if ($SHORT_HOSTNAME && $SHORT_HOSTNAME !~ /^[\w.-]+$/);
 
-# Set up signal handlers to force re-locking END block. HUP matters for
-# -f runs over ssh: a dropped session would otherwise kill us without
-# running END, leaving unlocked groups unlocked.
-$SIG{INT} = $SIG{TERM} = $SIG{HUP} = sub { die "Caught SIG$_[0], aborting.\n" };
+# Signals. INT, TERM and QUIT abort: the handler dies so that END re-locks
+# (the default action would skip END). HUP and PIPE mean the terminal or
+# ssh connection, or the reader of our output, has gone: output goes to
+# /dev/null and the install finishes and re-locks normally.
+$SIG{INT} = $SIG{TERM} = $SIG{QUIT} = \&abort_on_signal;
+$SIG{HUP} = $SIG{PIPE} = \&lose_connection;
 
 # Die if non-root
 die "Error. Must be run by root.\n" if ($> != 0);
@@ -553,50 +595,85 @@ $installed_something = 0;
 # If not, say nothing to install.
 # Ignore .sig signify files.
 opendir (my $dir_fh, $INSTALL_DIR) || die "Cannot open $INSTALL_DIR to read files. $!\n";
-@files = grep (!/^\.{1,2}$|\.sig$/, readdir ($dir_fh));
+@files = grep (!/^\.{1,2}$/, readdir ($dir_fh));
 closedir ($dir_fh);
+my @sig_files = sort (grep (/\.sig$/, @files));
+@files = grep (!/\.sig$/, @files);
 
-if ($use_syslock) {
-    # Add any signed .grp files to syslock groups to unlock/lock.
-    # The group file and its signature are staged into the private temp dir
-    # first, so the copy we verify is the copy we read.
-    @grp_files = grep (/\.grp$/, @files);
-    @files = grep (!/\.grp$/, @files);
-    foreach $file (@grp_files) {
-	if (!-e "$INSTALL_DIR/$file.sig") {
-	    print "Warning: Install dir contains group file without signature. $file\n";
-	}
-	# If signature verifies, add syslock groups and remove sig file.
-	else {
-	    my $staged_grp = stage_file ("$INSTALL_DIR/$file");
-	    my $staged_sig = stage_file ("$INSTALL_DIR/$file.sig");
-	    # Verify.
-	    if ($staged_grp && $staged_sig &&
-		(Signify::verify ($staged_grp, { public_key_path => $SIGNIFY_PUB_KEY }) ||
-		 Signify::verify ($staged_grp, { public_key_path => $PRIOR_SIGNIFY_PUB_KEY }))) {
-		open (my $fh, '<', $staged_grp) || die "Cannot open syslock group file. $! $staged_grp\n";
-		while (<$fh>) {
-		    chomp;
-		    my $group = $_; # grep overwrites $_ for its own ends
-		    next if ($group eq '');
-		    die "Invalid syslock group name \"$group\" in group file $file.\n"
-			unless ($group =~ /^[\w.-]+(?::[su](?:chg|appnd))?$/);
-		    push (@SYSLOCK_GROUPS, $group) unless (grep { $_ eq $group } @SYSLOCK_GROUPS);
-		}
-		close ($fh);
-		print "DEBUG: syslock_groups = @SYSLOCK_GROUPS\n" if ($debug_flag);
-	    }
-	    elsif ($staged_grp && $staged_sig) {
-		@errors = Signify::signify_error();
-		print "Bad signature on group file. $INSTALL_DIR/$file.sig @errors";
-	    }
-	    # Remove sig file.
-	    unlink ("$INSTALL_DIR/$file.sig");
-	}
-	# Remove file.
-	unlink ("$INSTALL_DIR/$file");
+# Signed .grp files name the syslock groups their package needs
+# (<package>.grp beside <package>). Each group file and its signature are
+# staged into the private temp dir first, so the copy we verify is the copy
+# we read. They stay in $INSTALL_DIR until their package is installed and
+# are removed with it, so a run that stops early leaves them for the retry.
+# A package whose group file is unsigned or fails verification is skipped:
+# it probably needs a group unlocked to install. Name order (not readdir
+# order), so that of two bundles for this host the older is installed first.
+@files = sort (@files);
+@grp_files = grep (/\.grp$/, @files);
+@files = grep (!/\.grp$/, @files);
+my %waiting = map { $_ => 1 } @files;
+foreach $file (@grp_files) {
+    (my $pkg = $file) =~ s/\.grp$//;
+    if (!$waiting{$pkg}) {
+	# distribute.pl never sends one: left in place to be examined.
+	print "Warning: unexpected group file with no package in $INSTALL_DIR (not used; examine and remove it). $file\n";
+	next;
     }
-} # use_syslock
+    if (!$use_syslock) { # removed with its package, not used
+	$pkg_has_grp{$pkg} = 1;
+	next;
+    }
+    if (!-e "$INSTALL_DIR/$file.sig") {
+	print "Warning: Install dir contains group file without signature. $file\n";
+	$skip_pkg{$pkg} = "its group file has no signature";
+	next;
+    }
+    my $staged_grp = stage_file ("$INSTALL_DIR/$file");
+    my $staged_sig = stage_file ("$INSTALL_DIR/$file.sig");
+    if (!$staged_grp || !$staged_sig) {
+	$skip_pkg{$pkg} = "its group file could not be staged";
+	next;
+    }
+    # Verify with this year's key, then last year's if it is present. If
+    # both fail, report this year's error (last year's was usually just
+    # "no readable public key").
+    my $grp_verified = Signify::verify ($staged_grp, { public_key_path => $SIGNIFY_PUB_KEY });
+    my @grp_errors = Signify::signify_error ();
+    $grp_verified = Signify::verify ($staged_grp, { public_key_path => $PRIOR_SIGNIFY_PUB_KEY })
+	if (!$grp_verified && -e $PRIOR_SIGNIFY_PUB_KEY);
+    if ($grp_verified) {
+	open (my $fh, '<', $staged_grp) || die "Cannot open syslock group file. $! $staged_grp\n";
+	while (<$fh>) {
+	    chomp;
+	    my $group = $_; # grep overwrites $_ for its own ends
+	    next if ($group eq '');
+	    die "Invalid syslock group name \"$group\" in group file $file.\n"
+		unless ($group =~ /^[\w.-]+(?::[su](?:chg|appnd))?$/);
+	    push (@SYSLOCK_GROUPS, $group) unless (grep { $_ eq $group } @SYSLOCK_GROUPS);
+	}
+	close ($fh);
+	$pkg_has_grp{$pkg} = 1;
+	print "DEBUG: syslock_groups = @SYSLOCK_GROUPS\n" if ($debug_flag);
+    }
+    else {
+	print "Bad signature on group file. $INSTALL_DIR/$file.sig @grp_errors";
+	$skip_pkg{$pkg} = "its group file failed verification";
+    }
+    check_interrupt ();
+}
+# The only signatures distribute.pl sends are for group files. Any other
+# .sig (for no group file, or beside a package that has none) is reported
+# and left in place to be examined.
+my %grp_present = map { $_ => 1 } @grp_files;
+foreach $file (@sig_files) {
+    (my $signed = $file) =~ s/\.sig$//;
+    next if ($grp_present{$signed});
+    print "Warning: unexpected signature file with no group file in $INSTALL_DIR (not used; examine and remove it). $file\n";
+}
+foreach $file (grep { $skip_pkg{$_} } @files) {
+    print "Skipping $file: $skip_pkg{$file}. Left in $INSTALL_DIR with its group file.\n";
+}
+@files = grep { !$skip_pkg{$_} } @files;
 
 die "Nothing to install.\n" if (!$files[0]);
 
@@ -691,6 +768,11 @@ if ($use_syslock) {
 
         if ($needs_unlock) {
             print "DEBUG: unlocking syslock group $syslock_group\n" if ($debug_flag);
+	    # Recorded before sysunlock runs: if it is interrupted or fails
+	    # part way, the group may be partly unlocked, and must be
+	    # re-locked. Re-locking a group that was not unlocked restores its
+	    # configured state, which is what re-locking does in any case.
+	    $unlocked_by_us{$syslock_group} = 1;
             my $unlock_exit_code = run_sysunlock ('-g', $syslock_group);
 
 	    if ($unlock_exit_code != 0) {
@@ -698,7 +780,6 @@ if ($use_syslock) {
 		relock_groups();
 		die "Failed to unlock syslock group $syslock_group (exit: $unlock_exit_code).\n";
 	    }
-            $unlocked_by_us{$syslock_group} = 1;
 
 	    # Skip post-check audit to verify unlock (previously only for
 	    # BSD/macOS with securelevel > 0 where partial unlocks can happen.
@@ -723,13 +804,16 @@ if ($use_syslock) {
 # verification and installation both use the staged copy, so a file
 # replaced in $INSTALL_DIR mid-run can't be substituted after verification.
 foreach $file (@files) {
+    # Act on an interrupt that a library's eval caught.
+    check_interrupt ();
+    $in_progress = $extract_progress = undef;
     if ($file =~ /^\Q$host\E-\d+-\d+-package\.tgz$/) {
 	my $staged = stage_file ("$INSTALL_DIR/$file");
 	next unless ($staged);
 	my ($extracted, $extract_error) = verify_and_extract_package ($staged);
 	# Remove file and create CHANGELOG entry if successfully installed.
 	if (defined ($extracted) && !defined ($extract_error) && @$extracted) {
-	    unlink ("$INSTALL_DIR/$file");
+	    remove_installed ($file);
 	    # Create CHANGELOG entry.
 	    push (@changelog_entry, "\tInstalled package $file:");
 	    foreach $line (@$extracted) {
@@ -760,13 +844,13 @@ foreach $file (@files) {
 	my $pkg_name = $1;
 	if (-d "/var/db/pkg/$pkg_name") {
 	    print "Package $file already installed per existence of directory /var/db/pkg/$pkg_name.\n";
-	    unlink ("$INSTALL_DIR/$file");
+	    remove_installed ($file);
 	}
 	else {
 	    my $staged = stage_file ("$INSTALL_DIR/$file");
 	    # Remove file and create CHANGELOG entry if successfully installed.
 	    if ($staged && install_pkg_add ($staged)) {
-		unlink ("$INSTALL_DIR/$file");
+		remove_installed ($file);
 
 		# Create CHANGELOG entry.
 		push (@changelog_entry, "\tUpgraded to $file.");
@@ -778,17 +862,14 @@ foreach $file (@files) {
     else {
 	print "Extraneous file in $INSTALL_DIR. Ignoring. $file\n";
     }
+    $in_progress = $extract_progress = undef;
 }
+check_interrupt ();
 
 # Update CHANGELOG before re-locking, in case it is ever placed in a
 # syslock group that we unlocked.
 if ($installed_something) {
-    open (my $fh, '>>', $CHANGELOG) || die "Cannot open $CHANGELOG for appending. $!\n";
-    print $fh "\n";
-    foreach $line (@changelog_entry) {
-	print $fh "$line\n";
-    }
-    close ($fh);
+    write_changelog () || die "Stopping: the CHANGELOG entry was not written.\n";
 }
 
 # Re-lock system. Only re-lock groups that we actually unlocked.
@@ -819,10 +900,112 @@ exit 1 if ($extract_failed);
 # unlocked. Signal handlers for INT, TERM, and HUP catch edge cases.
 # "local $?" is required: system() inside END would otherwise overwrite the
 # exit status, making a failed run (die) exit 0.
+# Perl runs no %SIG handler during END, so a signal here would end the
+# process at once, part way through re-locking: ignore them all first.
+# If the run stopped early, record what was installed, and any package
+# that was part way through, before re-locking.
 END {
     local $?;
+    $SIG{INT} = $SIG{TERM} = $SIG{QUIT} = $SIG{HUP} = $SIG{PIPE} = 'IGNORE';
+    if (!$changelog_written && @changelog_entry &&
+	($installed_something || defined ($in_progress))) {
+	if ($extract_progress && @$extract_progress) {
+	    push (@changelog_entry, "\tPARTIALLY installed package $in_progress (stopped part way):",
+		  @$extract_progress);
+	}
+	elsif (defined ($in_progress)) {
+	    push (@changelog_entry, "\tStopped while installing $in_progress; it may be partly installed.");
+	}
+	push (@changelog_entry, "\tinstall.pl stopped before finishing.");
+	write_changelog ();
+    }
     relock_groups() if ($use_syslock && %unlocked_by_us);
     rmtree ($temp_dir) if (defined ($temp_dir) && -d $temp_dir);
+}
+
+# Handler for INT, TERM and QUIT, and for a child killed by one of them.
+# Later ones are ignored from here on, so a second Ctrl-C cannot interrupt
+# the cleanup. If a library's eval catches the die, check_interrupt acts
+# on it at the next file.
+sub abort_on_signal {
+    my ($sig, $what) = @_;
+    $SIG{INT} = $SIG{TERM} = $SIG{QUIT} = 'IGNORE';
+    $interrupted = $sig;
+    die (defined ($what) ? "$what was interrupted (SIG$sig), aborting.\n"
+	 : "Caught SIG$sig, aborting.\n");
+}
+
+sub check_interrupt {
+    die "Caught SIG$interrupted, aborting.\n" if ($interrupted);
+}
+
+# Handler for HUP and PIPE: the terminal or ssh connection, or the reader of
+# our output, has gone. Send output to /dev/null (and read end of input, so
+# a prompt is answered "no") and carry on, so the install finishes and
+# re-locks; CHANGELOG records that this happened.
+sub lose_connection {
+    my ($sig) = @_;
+    return if ($connection_lost);
+    $connection_lost = $sig;
+    open (STDIN, '<', '/dev/null');
+    open (STDOUT, '>', '/dev/null');
+    open (STDERR, '>', '/dev/null');
+}
+
+# A child killed by INT, TERM or QUIT was most likely hit by a Ctrl-C at
+# the terminal, which reaches the child and not us (Perl ignores INT and
+# QUIT during system()). Stop the run as if it had reached us.
+sub stop_if_interrupted {
+    my ($what, $status) = @_;
+    my %stop = (POSIX::SIGINT() => 'INT', POSIX::SIGTERM() => 'TERM',
+		POSIX::SIGQUIT() => 'QUIT');
+    my $sig = $status & 127;
+    abort_on_signal ($stop{$sig}, $what) if ($status != -1 && $stop{$sig});
+}
+
+# Remove an installed (or already installed) package from $INSTALL_DIR,
+# with its group file and signature.
+sub remove_installed {
+    my ($file) = @_;
+    my @remove = ($file);
+    push (@remove, "$file.grp", "$file.grp.sig") if ($pkg_has_grp{$file});
+    foreach my $f (@remove) {
+	next unless (-e "$INSTALL_DIR/$f");
+	unlink ("$INSTALL_DIR/$f") || print "Could not remove $INSTALL_DIR/$f. $!\n";
+    }
+}
+
+# Append the CHANGELOG entry. Returns 1 on success. Written once.
+sub write_changelog {
+    $changelog_written = 1;
+    push (@changelog_entry, "\tConnection lost (SIG$connection_lost); install.pl finished with its output discarded.")
+	if ($connection_lost);
+    my $fh;
+    if (!open ($fh, '>>', $CHANGELOG)) {
+	print STDERR "Cannot open $CHANGELOG for appending. $!\n";
+	return 0;
+    }
+    print $fh "\n";
+    foreach my $entry_line (@changelog_entry) {
+	print $fh "$entry_line\n";
+    }
+    if (!close ($fh)) {
+	print STDERR "Cannot write $CHANGELOG. $!\n";
+	return 0;
+    }
+    return 1;
+}
+
+# After the connection is lost nobody sees our output, so a problem found
+# after the CHANGELOG entry was written (a failed re-lock) is appended to
+# it instead.
+sub note_after_changelog {
+    my ($msg) = @_;
+    return unless ($connection_lost);
+    if (open (my $fh, '>>', $CHANGELOG)) {
+	print $fh "\t$msg\n";
+	close ($fh);
+    }
 }
 
 # True if $file is an OpenBSD package (not this host's plain/custom
@@ -850,21 +1033,53 @@ sub syslock_conf_groups {
 }
 
 # Subroutine to relock syslock groups. A failed re-lock is reported loudly,
-# since it can leave files unlocked.
+# since it can leave files unlocked. INT, TERM and QUIT are ignored while
+# it runs, and syslock runs in its own process group (run_relock), so a
+# Ctrl-C at the terminal can interrupt neither.
 sub relock_groups {
+    local @SIG{qw(INT TERM QUIT)} = ('IGNORE') x 3;
     foreach my $syslock_group (@SYSLOCK_GROUPS) {
-        if (delete $unlocked_by_us{$syslock_group}) { # delete makes this one-shot, calling twice is no-op
-            print "DEBUG: re-locking syslock group $syslock_group\n" if ($debug_flag);
-            system ($SYSLOCK, '-g', $syslock_group);
-	    if ($? != 0) {
-		my $why = ($? == -1) ? "could not run $SYSLOCK: $!"
-		    : ($? & 127) ? 'killed by signal ' . ($? & 127)
-		    : 'exit ' . ($? >> 8);
-		print STDERR "WARNING: re-lock of syslock group $syslock_group FAILED ($why).\n";
-		print STDERR "WARNING: files may be left unlocked; run '$SYSLOCK -g $syslock_group' manually.\n";
-	    }
-        }
+        next unless ($unlocked_by_us{$syslock_group});
+	print "DEBUG: re-locking syslock group $syslock_group\n" if ($debug_flag);
+	my $status = run_relock ($syslock_group);
+	delete $unlocked_by_us{$syslock_group}; # one-shot: calling twice is a no-op
+	if ($status != 0) {
+	    my $why = ($status == -1) ? "could not run $SYSLOCK: $!"
+		: ($status & 127) ? 'killed by signal ' . ($status & 127)
+		: 'exit ' . ($status >> 8);
+	    print STDERR "WARNING: re-lock of syslock group $syslock_group FAILED ($why).\n";
+	    print STDERR "WARNING: files may be left unlocked; run '$SYSLOCK -g $syslock_group' manually.\n";
+	    note_after_changelog ("WARNING: re-lock of syslock group $syslock_group FAILED ($why); run '$SYSLOCK -g $syslock_group'.");
+	}
     }
+}
+
+# Run syslock -g $group in its own process group, so that signals the
+# terminal sends to the foreground group (Ctrl-C, Ctrl-\, hangup) do not
+# reach it. SIGTTOU is ignored in the child so its output still reaches a
+# terminal that has tostop set. Returns the wait status, as system() would
+# leave in $?.
+sub run_relock {
+    my ($group) = @_;
+    my $pid = fork ();
+    if (!defined ($pid)) {
+	system ($SYSLOCK, '-g', $group);
+	return $?;
+    }
+    if ($pid == 0) {
+	# A copy of this script: never die, exit or return from here.
+	POSIX::setpgid (0, 0);
+	$SIG{TTOU} = 'IGNORE';
+	{
+	    no warnings 'exec';
+	    exec ($SYSLOCK, '-g', $group);
+	}
+	syswrite (STDERR, "Could not exec $SYSLOCK. $!\n");
+	POSIX::_exit (127);
+    }
+    POSIX::setpgid ($pid, $pid); # also from this side, so it holds at once
+    waitpid ($pid, 0);
+    return $?;
 }
 
 # Run sysunlock with the given arguments and return its exit code. Dies if
@@ -874,9 +1089,11 @@ sub relock_groups {
 sub run_sysunlock {
     my (@args) = @_;
     system ($SYSUNLOCK, @args);
-    die "Could not run $SYSUNLOCK @args: $!\n" if ($? == -1);
-    die "$SYSUNLOCK @args killed by signal " . ($? & 127) . "\n" if ($? & 127);
-    return ($? >> 8);
+    my $status = $?;
+    die "Could not run $SYSUNLOCK @args: $!\n" if ($status == -1);
+    stop_if_interrupted ("$SYSUNLOCK @args", $status);
+    die "$SYSUNLOCK @args killed by signal " . ($status & 127) . "\n" if ($status & 127);
+    return ($status >> 8);
 }
 
 # Copy a file from $INSTALL_DIR (writable by other accounts) into the
@@ -932,12 +1149,18 @@ sub install_pkg_add {
     # package it installs is the same one verify_signature approved
     # under this script's stricter key policy.
     print "DEBUG: installing package $file\n" if ($debug_flag);
-    if (system ($PKG_ADD, $file)) {
-	return 0; # failure (system returns nonzero for failure)
-    }
-    else {
-	return 1; # success (system returns 0 for success)
-    }
+    # From here the system may be changed, so a stop is recorded in CHANGELOG.
+    $in_progress = basename ($file);
+    system ($PKG_ADD, $file);
+    my $status = $?;
+    return 1 if ($status == 0);
+    stop_if_interrupted ("$PKG_ADD " . basename ($file), $status);
+    my $why = ($status == -1) ? "could not be run: $!"
+	: ($status & 127) ? 'was killed by signal ' . ($status & 127)
+	: 'exited with status ' . ($status >> 8);
+    print "$PKG_ADD " . basename ($file) . " $why.\n";
+    push (@changelog_entry, "\t$PKG_ADD " . basename ($file) . " $why.") if ($connection_lost);
+    return 0;
 }
 
 # Builtin minimal pkg_add, called after signature already verified.
@@ -1133,6 +1356,9 @@ sub minimal_pkg_add {
     #     files to remove if unchanged, checking for custom installed configs
     #     for macOS/linux.
     my $old_pkg_display_hash;
+    # From here the system may be changed (an older version deleted, files
+    # extracted), so a stop is recorded in CHANGELOG.
+    $in_progress = basename ($file);
     if ($older_package = older_package_installed ($file)) {
 	if ($older_package =~ /^newer:(.*)$/) {
 	    print "Newer package $1 already installed.\n";
@@ -1819,7 +2045,7 @@ sub minimal_pkg_delete {
 # file verified is the file extracted.
 sub verify_and_extract_package {
     my ($file) = @_;
-    my ($tar, @fileobjs, $fileobj, $filedir, $filename);
+    my ($tar, @fileobjs, $fileobj);
     my (@output, $line);
 
     if (!verify_signature ($file, 0)) { # 0 = plain/custom
@@ -1840,6 +2066,10 @@ sub verify_and_extract_package {
     }
     $tar->setcwd ( cwd() );
     print "DEBUG: extracting tar file $file\n" if ($debug_flag);
+    # From here the system may be changed: if the run stops, END records
+    # the entries written so far.
+    $in_progress = basename ($file);
+    $extract_progress = \@output;
 
     # One entry at a time, in archive order, so that if one cannot be
     # written (an immutable file whose syslock group was not unlocked,
@@ -1859,10 +2089,10 @@ sub verify_and_extract_package {
 		. " check that syslock groups covering both were unlocked)" if ($eperm);
 	    return (\@output, $error);
 	}
-	# Indent each filename line with a tab, three spaces, and a leading slash.
-	$filedir = $fileobj->prefix;
-	$filename = $fileobj->name;
-	$line = "\t" . $THREE_SPACES . '/' . $filedir . '/' . $filename;
+	# Indent each filename line with a tab, three spaces, and a leading
+	# slash. full_path joins prefix and name; joining them by hand gave
+	# "//path" whenever the prefix was empty (paths under 100 characters).
+	$line = "\t" . $THREE_SPACES . '/' . $fileobj->full_path;
 	push (@output, $line);
     }
 
@@ -1906,6 +2136,12 @@ sub yes_or_no {
     while (1) {
         print "$query";
         $answer = <STDIN>;
+        # End of input (Ctrl-D, a closed or hung-up terminal, </dev/null)
+        # is "no"; it used to repeat the prompt forever.
+        if (!defined ($answer)) {
+            print "\n";
+            return 0;
+        }
         chomp ($answer);
 
         if ($answer eq 'yes' || $answer eq 'y') {

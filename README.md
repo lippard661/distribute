@@ -122,6 +122,17 @@ install.pl reports which entry failed, records the files that were
 installed in `/etc/CHANGELOG` as a partial install, leaves the package
 in the install directory, and exits 1.
 
+Files are installed in name order, so of two bundles waiting for the
+same host, the older is installed first. If install.pl stops early
+(Ctrl-C, Ctrl-\, `kill`, or an error), it records in `/etc/CHANGELOG`
+what it had installed and any package it was part way through,
+re-locks every syslock group it unlocked, and leaves the remaining
+packages, with their `.grp` files, for the next run. Further Ctrl-Cs
+do not interrupt the re-lock. If the terminal or ssh connection is lost
+(SIGHUP), or whatever reads its output goes away (SIGPIPE), install.pl
+discards its output and finishes the install, and `/etc/CHANGELOG` says
+so; a prompt reached after that is answered "no".
+
 **Package types handled**:
 - `<hostname>-<date>-<time>-package.tgz` — plain/custom package created
   by distribute.pl; verified and extracted to filesystem root
@@ -419,6 +430,12 @@ package, and alongside each package whose config entry has
 for installation. install.pl reads and verifies this file, then, for
 each group that has locked files (`sysunlock -g <group> -a -o -q`), calls
 `sysunlock -g <group>` before installing and `syslock -g <group>` after.
+A `.grp` file and its signature are removed only when their package is
+installed. A package whose `.grp` file has no signature or fails
+verification is skipped and left in place with it, since installing it
+would probably need a group that cannot be unlocked. A `.grp` file with
+no package, or a `.sig` file with no `.grp`, should never be there: it is
+reported on every run and left in place to be examined, and not used.
 
 The `local` syslock group (covering `/usr/local`) is always included.
 
