@@ -211,6 +211,15 @@
 #    closed terminal, </dev/null) as "no"; it repeated the prompt forever.
 #    Shared with install.pl 1.10, which needs it to finish an install
 #    after a lost connection.
+# Modified 1 January 2027 by Claude Opus 5.5 at the direction of Jim
+#    Lippard (version 1.10c): a macro that refers back to itself, directly
+#    or through other macros, is reported ("Macro loop %%A%% -> %%B%% ->
+#    %%A%%") instead of making distribute.pl loop forever while parsing
+#    the config. A config with no "name:" entries is reported as such; it
+#    died with "No "file:" defined for "name:"  before next "name:"" and
+#    two uninitialized-value warnings. A last entry missing a required
+#    field is reported as missing "before the end of config file" (the
+#    message spoke of a next "name:" line and quoted an undefined line).
 use strict;
 use warnings;
 use Archive::Tar;
@@ -230,7 +239,7 @@ use if $^O eq "openbsd", "OpenBSD::MkTemp", qw( mkdtemp );
 use if $^O eq "openbsd", "OpenBSD::Pledge";
 use if $^O eq "openbsd", "OpenBSD::Unveil";
 
-my $VERSION = 'distribute.pl version 1.10b of 31 December 2026.';
+my $VERSION = 'distribute.pl version 1.10c of 1 January 2027.';
 
 my $INSTALL_DIR = '/var/install';
 my $PKG_DIR = '/usr/ports/packages/amd64/all';
@@ -931,6 +940,22 @@ sub cleanup {
 }
 
 # Subroutine to parse config file.
+# Value of macro $name with any macros in it expanded, for the config line
+# being parsed (line number and text are for error messages). @$chain holds
+# the macros being expanded around this one; meeting one of them again is a
+# loop, which would never end.
+sub macro_value {
+    my ($name, $macros, $chain, $line_no, $line) = @_;
+    die "Macro loop " . join (' -> ', map { "%%$_%%" } @$chain, $name) .
+	" on line $line_no. $line\n" if (grep { $_ eq $name } @$chain);
+    die "Undefined macro %%$name%% on line $line_no. $line\n"
+	if (!defined ($macros->{$name}));
+    my @inner_chain = (@$chain, $name);
+    (my $value = $macros->{$name}) =~
+	s/%%([\w\-]+)%%/macro_value ($1, $macros, \@inner_chain, $line_no, $line)/ge;
+    return $value;
+}
+
 sub parse_config {
     my ($config_file) = @_;
 
@@ -942,7 +967,7 @@ sub parse_config {
 	$field, $value, $current_name,
 	@syslock_groups, $group, @hosts, $host, @except_hosts);
     my ($got_file, $got_dest, $got_type, $got_syslock_groups, $got_hosts);
-    my (%macros, $macro_name, $have_macros, $more_to_process);
+    my (%macros, $have_macros);
 
     $current_name = undef;
     $line_no = 0;
@@ -967,21 +992,11 @@ sub parse_config {
 	    $field = $1;
 	    $value = $2;
 
-	    # any macros to expand?
-	    $more_to_process = 1;
-	    while ($have_macros && $more_to_process) {
-		if ($value =~ /%%([\w\-]+)%%/) {
-		    $macro_name = $1;
-		    if (defined ($macros{$macro_name})) {
-			$value =~ s/%%$macro_name%%/$macros{$macro_name}/g;
-		    }
-		    else {
-			die "Undefined macro %%$macro_name%% on line $line_no. $_\n";
-		    }
-		}
-		else {
-		    $more_to_process = 0;
-		}
+	    # any macros to expand? (Macros can use other macros; see
+	    # macro_value.)
+	    if ($have_macros) {
+		my $config_line = $_;
+		$value =~ s/%%([\w\-]+)%%/macro_value ($1, \%macros, [], $line_no, $config_line)/ge;
 	    }
 	    
 	    if ($field eq 'host-list') {
@@ -1170,12 +1185,17 @@ sub parse_config {
     }
     close ($config_fh);
 
-    # Did we get required fields for last "name:"? Same checks as at each subsequent "name:" above.
-    die "No \"file:\" defined for \"name:\" $current_name before next \"name:\" on line $line_no. $_\n" if (!$got_file);
-    die "No \"type:\" defined for \"name:\" $current_name before next \"name:\" on line $line_no. $_\n" if (!$got_type);
+    # A config with no "name:" entries has nothing to distribute.
+    die "No \"name:\" entries in config file $config_file.\n" if (!defined ($current_name));
+
+    # Did we get required fields for last "name:"? Same checks as at each
+    # subsequent "name:" above, but at the end of the file (where there is
+    # no next "name:" line to quote).
+    die "No \"file:\" defined for \"name: $current_name\" before the end of config file $config_file.\n" if (!$got_file);
+    die "No \"type:\" defined for \"name: $current_name\" before the end of config file $config_file.\n" if (!$got_type);
     # syslock-groups should always be optional.
-#    die "No \"syslock-groups:\" defined for \"name:\" $current_name before next \"name:\" on line $line_no. $_\n" if (!$got_syslock_groups);
-    die "No \"hosts:\" defined for \"name:\" $current_name before next \"name:\" on line $line_no. $_\n" if (!$got_hosts);
+#    die "No \"syslock-groups:\" defined for \"name: $current_name\" before the end of config file $config_file.\n" if (!$got_syslock_groups);
+    die "No \"hosts:\" defined for \"name: $current_name\" before the end of config file $config_file.\n" if (!$got_hosts);
 
     # Multi-file custom entries pair file: and dest: lists one to one;
     # check now rather than after the interactive prompts.

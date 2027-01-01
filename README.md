@@ -21,11 +21,12 @@ Also included in this repo:
 The OpenBSD packages are signed with signify. To verify:
 ```
 signify -Vz -p discord.org-2026-pkg.pub -x install-<version>.tgz -m /dev/null
-signify -Vz -p discord.org-2026-pkg.pub -x distribute-<version>.tgz -m /dev/null
+signify -Vz -p discord.org-2027-pkg.pub -x distribute-<version>.tgz -m /dev/null
 ```
 (On Linux the command is `signify-openbsd`; on macOS with Homebrew,
 `signify`.)
 Public key: https://www.discord.org/lippard/software/discord.org-2026-pkg.pub
+and https://www.discord.org/lippard/software/discord.org-2027-pkg.pub
 
 ## Overview
 
@@ -294,7 +295,10 @@ Custom variables for each custom type (any other name is an error):
   every host.
 
 Macros defined with `MACRONAME = "value"` can be referenced as
-`%%MACRONAME%%` in any field value.
+`%%MACRONAME%%` in any field value. A macro's value can use other macros
+(`CERTDIR = "%%CADIR%%/certs"`); they are expanded where used, so both
+need only be defined before the first line that uses them. A macro that
+refers back to itself, directly or through other macros, is an error.
 
 **Package name convention**: packages are specified as `<name>-PKG` in
 the `file:` field; distribute.pl finds the latest version of that package
